@@ -51,7 +51,7 @@ actor UsageStore {
         var sevenDayWindow = sevenDay.map { WindowAccumulator(window: $0) }
 
         guard let topLevel = try? fm.contentsOfDirectory(atPath: projectsDir.path(percentEncoded: false)) else {
-            return Result(summary: UsageSummary(), fiveHourTokens: fiveHourWindow?.tokens, sevenDayTokens: sevenDayWindow?.tokens)
+            return Result(summary: UsageSummary(), fiveHourTokens: fiveHourWindow?.result, sevenDayTokens: sevenDayWindow?.result)
         }
 
         var history = loadHistory()
@@ -61,6 +61,9 @@ actor UsageStore {
         var order: [String] = []
         var dailyUsage: [String: Double] = [:]
         var globalModelBreakdown: [String: Double] = [:]
+        // Input plus output tokens, and cost per model, per local day.
+        var dailyTokens: [String: Double] = [:]
+        var dailyModelCost: [String: [String: Double]] = [:]
         // Shared across every project and file so cross-file duplicates from resumed
         // sessions are counted once. Whichever project is scanned first owns a
         // duplicated entry, so the scan order is sorted: unstable attribution would
@@ -116,6 +119,8 @@ actor UsageStore {
                         let day = days.key(for: ts)
                         project.dailyCost[day, default: 0] += entry.cost
                         dailyUsage[day, default: 0] += entry.cost
+                        dailyTokens[day, default: 0] += Double(entry.input + entry.output)
+                        dailyModelCost[day, default: [:]][entry.model, default: 0] += entry.cost
                     } else {
                         // No usable timestamp: keep the cost in the project total under a
                         // key that can never match a today/month prefix filter.
@@ -150,6 +155,10 @@ actor UsageStore {
         historyV2Correction?.apply(to: &history)
         Self.mergeMax(&dailyUsage, history.dailyUsage)
         Self.mergeMax(&globalModelBreakdown, history.globalModelBreakdown)
+        Self.mergeMax(&dailyTokens, history.dailyTokens)
+        for (day, models) in history.dailyModelCost {
+            Self.mergeMax(&dailyModelCost[day, default: [:]], models)
+        }
 
         for dir in history.projects.keys.sorted() {
             let saved = history.projects[dir]!
@@ -184,6 +193,8 @@ actor UsageStore {
         updated.lastUpdated = Self.formatDate(now)
         updated.dailyUsage = dailyUsage
         updated.globalModelBreakdown = globalModelBreakdown
+        updated.dailyTokens = dailyTokens
+        updated.dailyModelCost = dailyModelCost
         for (dir, project) in projects {
             updated.projects[dir] = HistoryProject(project)
         }
@@ -215,17 +226,24 @@ actor UsageStore {
             .sorted { $0.project.activeSeconds > $1.project.activeSeconds }
             .prefix(6)
 
+        // Every day from the first of the earliest month with usage, for the chart's
+        // month navigation.
         let calendar = Calendar.current
         let startOfToday = calendar.startOfDay(for: now)
-        let dailySpend = (0..<14).reversed().compactMap { offset -> DailySpend? in
-            guard let date = calendar.date(byAdding: .day, value: -offset, to: startOfToday) else { return nil }
-            return DailySpend(date: date, cost: dailyUsage[days.key(for: date)] ?? 0)
+        let firstUsage = dailyUsage.filter { $0.value > 0 }.keys.compactMap { Self.dayDate($0, calendar: calendar) }.min()
+        var date = calendar.dateInterval(of: .month, for: min(firstUsage ?? startOfToday, startOfToday))?.start ?? startOfToday
+        var dailySpend: [DailySpend] = []
+        while date <= startOfToday {
+            let key = days.key(for: date)
+            dailySpend.append(DailySpend(
+                date: date,
+                cost: dailyUsage[key] ?? 0,
+                tokens: dailyTokens[key].map { Int($0) },
+                models: Self.modelSpend(dailyModelCost[key] ?? [:])
+            ))
+            guard let next = calendar.date(byAdding: .day, value: 1, to: date) else { break }
+            date = next
         }
-
-        // Dated snapshots of one model share its display name.
-        let modelSpend = Dictionary(grouping: globalModelBreakdown.filter { $0.value > 0 }) { Format.modelName($0.key) }
-            .map { ModelSpend(name: $0.key, cost: $0.value.reduce(0) { $0 + $1.value }) }
-            .sorted { $0.cost > $1.cost }
 
         return Result(
             summary: UsageSummary(
@@ -235,10 +253,10 @@ actor UsageStore {
                 mostTimeProjects: mostTime.map { $0.project.summary(id: $0.dir) },
                 projectCount: all.filter { $0.project.cost > 0 }.count,
                 dailySpend: dailySpend,
-                modelSpend: modelSpend
+                modelSpend: Self.modelSpend(globalModelBreakdown)
             ),
-            fiveHourTokens: fiveHourWindow?.tokens,
-            sevenDayTokens: sevenDayWindow?.tokens
+            fiveHourTokens: fiveHourWindow?.result,
+            sevenDayTokens: sevenDayWindow?.result
         )
     }
 
@@ -421,6 +439,21 @@ actor UsageStore {
         return daily
     }
 
+    /// Spend per model id → per display name, highest first. Dated snapshots of one
+    /// model share its display name.
+    private static func modelSpend(_ costs: [String: Double]) -> [ModelSpend] {
+        Dictionary(grouping: costs.filter { $0.value > 0 }) { Format.modelName($0.key) }
+            .map { ModelSpend(name: $0.key, cost: $0.value.reduce(0) { $0 + $1.value }) }
+            .sorted { $0.cost > $1.cost }
+    }
+
+    /// The local start of a "2026-10-19" day key; nil for "unknown" or garbage.
+    private static func dayDate(_ key: String, calendar: Calendar) -> Date? {
+        let parts = key.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+    }
+
     private static func mergeMax(_ target: inout [String: Double], _ source: [String: Double]) {
         for (key, value) in source {
             target[key] = max(target[key] ?? 0, value)
@@ -519,7 +552,18 @@ private struct ParsedFile {
 private struct WindowAccumulator {
     let window: TimeWindow
     var tokens = WindowTokens()
+    /// Input plus output tokens per model id.
+    var modelTokens: [String: Int] = [:]
     var seen = Set<String>()
+
+    /// The totals, with the model ids grouped by display name.
+    var result: WindowTokens {
+        var result = tokens
+        result.models = Dictionary(grouping: modelTokens.filter { $0.value > 0 }) { Format.modelName($0.key) }
+            .map { ModelTokens(name: $0.key, tokens: $0.value.reduce(0) { $0 + $1.value }) }
+            .sorted { $0.tokens > $1.tokens }
+        return result
+    }
 
     mutating func add(_ entry: Entry, fileModified: Date) {
         // A file last written before the window opened cannot contain entries inside it.
@@ -531,6 +575,7 @@ private struct WindowAccumulator {
         tokens.output += entry.output
         tokens.cacheRead += entry.cacheRead
         tokens.cacheWrite += entry.cacheWrite
+        modelTokens[entry.model, default: 0] += entry.input + entry.output
     }
 }
 
@@ -651,6 +696,11 @@ private struct History: Codable {
     var dailyUsage: [String: Double] = [:]
     var projects: [String: HistoryProject] = [:]
     var globalModelBreakdown: [String: Double] = [:]
+    /// Input plus output tokens per day. Absent from files written before per-day
+    /// detail was kept.
+    var dailyTokens: [String: Double] = [:]
+    /// Cost per model id per day. Absent likewise.
+    var dailyModelCost: [String: [String: Double]] = [:]
 
     init() {}
 
@@ -661,6 +711,9 @@ private struct History: Codable {
         dailyUsage = c.numberMap(.dailyUsage)
         projects = (try? c.decodeIfPresent([String: HistoryProject].self, forKey: .projects)) ?? [:]
         globalModelBreakdown = c.numberMap(.globalModelBreakdown)
+        dailyTokens = c.numberMap(.dailyTokens)
+        let models = (try? c.decodeIfPresent([String: [String: Double?]].self, forKey: .dailyModelCost)) ?? nil
+        dailyModelCost = models?.mapValues { $0.compactMapValues { $0 } } ?? [:]
     }
 }
 

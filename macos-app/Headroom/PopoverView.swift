@@ -195,6 +195,10 @@ struct PopoverView: View {
             }
             HeadroomBar(headroom: left, height: 8)
                 .accessibilityLabel("\(left.percent) percent of the \(name) window left")
+            if let models = tokens?.models, !models.isEmpty {
+                WindowModelRows(models: ModelTokens.folded(models, limit: 3), palette: palette)
+                    .accessibilityLabel("Tokens used in the \(name) window, by model")
+            }
         }
     }
 
@@ -224,7 +228,16 @@ struct PopoverView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            if let models = model.sevenDayTokens?.models, !models.isEmpty {
+                WindowModelLine(models: ModelTokens.folded(models, limit: 3), palette: palette)
+                    .accessibilityLabel("Tokens used in the 7-day window, by model")
+            }
         }
+    }
+
+    /// One color per model throughout the popover.
+    private var palette: ModelPalette {
+        ModelPalette(model.usage?.modelSpend ?? [])
     }
 
     /// "Resets in 2h 14m", or "Resets now" once the window has rolled over.
@@ -329,12 +342,12 @@ struct PopoverView: View {
                 }
             }
             if let days = model.usage?.dailySpend, !days.isEmpty {
-                SpendChart(days: days)
+                MonthChart(days: days, palette: palette, isShown: presentation.isShown)
             }
             if let models = model.usage?.modelSpend, !models.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     sectionTitle("By model · all time")
-                    ModelList(models: models)
+                    ModelList(models: models, palette: palette)
                 }
             }
         }
@@ -592,50 +605,348 @@ private struct StatusPill: View {
     }
 }
 
-private struct SpendChart: View {
+/// Daily spend for one calendar month. Hovering a day shows its detail in the strip
+/// under the bars; the month menu and arrows step through months with usage.
+private struct MonthChart: View {
+    /// Every day from the first of the earliest month with usage; today last.
     let days: [DailySpend]
+    let palette: ModelPalette
+    let isShown: Bool
+    /// Start of the month shown; nil for the latest.
+    @State private var selection: Date?
+    @State private var hovered: Date?
 
-    var body: some View {
-        let peak = days.max { $0.cost < $1.cost }
-        let scale = max(peak?.cost ?? 0, 0.01)
-        VStack(spacing: 4) {
-            HStack(alignment: .bottom, spacing: 3) {
-                ForEach(days) { day in
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(day.id == days.last?.id ? Color.accentColor : Color.secondary.opacity(0.35))
-                        .frame(height: max(2, 56 * day.cost / scale))
-                        .frame(maxWidth: .infinity)
-                        .help("\(Format.shortDate(day.date) ?? ""): \(Format.cost(day.cost))")
-                }
-            }
-            .frame(height: 56, alignment: .bottom)
-            HStack {
-                Text(Format.shortDate(days.first?.date) ?? "")
-                Spacer()
-                if let peak, peak.cost > 0 {
-                    Text("Peak \(Format.cost(peak.cost)) · \(Format.shortDate(peak.date) ?? "")")
-                }
-                Spacer()
-                Text("Today")
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityText(peak: peak))
+    private struct Month: Identifiable {
+        let start: Date
+        var days: [DailySpend] = []
+        var id: Date { start }
+        var total: Double { days.reduce(0) { $0 + $1.cost } }
     }
 
-    private func accessibilityText(peak: DailySpend?) -> String {
-        guard let peak, peak.cost > 0 else { return "No spend in the last \(days.count) days" }
-        return "Daily spend over the last \(days.count) days, highest \(Format.cost(peak.cost)) on \(Format.shortDate(peak.date) ?? "")"
+    private static let barHeight: CGFloat = 62
+
+    /// Months with any spend, plus the current one.
+    private var months: [Month] {
+        let calendar = Calendar.current
+        var months: [Month] = []
+        for day in days {
+            let start = calendar.dateInterval(of: .month, for: day.date)?.start ?? day.date
+            if months.last?.start != start { months.append(Month(start: start)) }
+            months[months.count - 1].days.append(day)
+        }
+        return months.enumerated().filter { $0.element.total > 0 || $0.offset == months.count - 1 }.map(\.element)
+    }
+
+    var body: some View {
+        let months = months
+        let index = months.firstIndex { $0.start == selection } ?? months.count - 1
+        let month = months[index]
+        let length = Calendar.current.range(of: .day, in: .month, for: month.start)?.count ?? month.days.count
+        let hoveredDay = month.days.first { $0.date == hovered }
+        VStack(alignment: .leading, spacing: 6) {
+            header(months: months, index: index)
+            VStack(spacing: 3) {
+                bars(month: month, length: length)
+                HStack {
+                    Text(Self.dayLabel(month.start, day: 1))
+                    Spacer()
+                    Text(Self.dayLabel(month.start, day: 15))
+                    Spacer()
+                    Text(Self.dayLabel(month.start, day: length))
+                }
+                .font(.caption2)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            }
+            detail(month: month, day: hoveredDay)
+        }
+        .onChange(of: isShown) { _, shown in
+            // Opens on the current month every time.
+            if !shown {
+                selection = nil
+                hovered = nil
+            }
+        }
+    }
+
+    private func header(months: [Month], index: Int) -> some View {
+        HStack(spacing: 2) {
+            Menu {
+                Picker("Month", selection: Binding(
+                    get: { months[index].start },
+                    set: { select($0) }
+                )) {
+                    ForEach(months.reversed()) { month in
+                        Text("\(Self.title(month.start)) · \(Format.cost(month.total))").tag(month.start)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                Text(Self.title(months[index].start))
+                    .font(.caption.weight(.semibold))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Choose a month")
+            Spacer()
+            stepButton("chevron.left", label: "Previous month", to: index > 0 ? months[index - 1].start : nil)
+            stepButton("chevron.right", label: "Next month", to: index < months.count - 1 ? months[index + 1].start : nil)
+        }
+    }
+
+    private func stepButton(_ symbol: String, label: String, to target: Date?) -> some View {
+        Button {
+            if let target { select(target) }
+        } label: {
+            Image(systemName: symbol)
+                .font(.caption.weight(.semibold))
+                .frame(width: 22, height: 22)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.borderless)
+        .disabled(target == nil)
+        .help(label)
+        .accessibilityLabel(label)
+    }
+
+    private func select(_ start: Date) {
+        selection = start
+        hovered = nil
+    }
+
+    private func bars(month: Month, length: Int) -> some View {
+        let scale = max(month.days.map(\.cost).max() ?? 0, 0.01)
+        let today = days.last?.date
+        return HStack(alignment: .bottom, spacing: 2) {
+            ForEach(Array(0..<length), id: \.self) { offset in
+                // Days still to come in the current month have no entry.
+                let day = offset < month.days.count ? month.days[offset] : nil
+                let isHovered = day != nil && day?.date == hovered
+                let isToday = day != nil && day?.date == today
+                let color: Color = if day == nil {
+                    Color.secondary.opacity(0.12)
+                } else if isHovered || (isToday && hovered == nil) {
+                    Color.accentColor
+                } else {
+                    Color.secondary.opacity((day?.cost ?? 0) > 0 ? 0.35 : 0.2)
+                }
+                ZStack(alignment: .bottom) {
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(isHovered ? Color.accentColor.opacity(0.1) : .clear)
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(color)
+                        .frame(height: max(2, Self.barHeight * (day?.cost ?? 0) / scale))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(.rect)
+                .onHover { inside in
+                    if inside { hovered = day?.date }
+                }
+            }
+        }
+        .frame(height: Self.barHeight + 2)
+        .onHover { inside in
+            if !inside { hovered = nil }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText(month: month))
+    }
+
+    /// The hovered day, or else the month: two lines in a fixed-height strip, so the
+    /// popover doesn't change size while the pointer moves.
+    private func detail(month: Month, day: DailySpend?) -> some View {
+        let title: String
+        let value: String
+        let lead: String
+        var models: [ModelSpend] = []
+        if let day {
+            let isToday = day.date == days.last?.date
+            title = day.date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()) + (isToday ? " · today" : "")
+            value = Format.cost(day.cost)
+            if day.cost <= 0 {
+                lead = "No usage"
+            } else if day.tokens == nil && day.models.isEmpty {
+                lead = "No model detail recorded"
+            } else {
+                lead = Format.tokens(day.tokens).map { "\($0) tokens" } ?? ""
+                models = Array(day.models.prefix(2))
+            }
+        } else {
+            let isCurrent = month.start == months.last?.start
+            let name = month.start.formatted(.dateTime.month(.wide))
+            title = isCurrent ? "\(name) so far" : "\(name) total"
+            value = Format.cost(month.total)
+            let active = month.days.filter { $0.cost > 0 }
+            if let peak = active.max(by: { $0.cost < $1.cost }) {
+                let average = Format.cost(month.total / Double(active.count))
+                let count = active.count == 1 ? "1 day" : "\(active.count) days"
+                lead = "\(count) · avg \(average) · peak \(Format.cost(peak.cost)) on \(Format.shortDate(peak.date) ?? "")"
+            } else {
+                lead = "No usage"
+            }
+        }
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(title)
+                Spacer(minLength: 6)
+                Text(value)
+                    .monospacedDigit()
+            }
+            .font(.callout.weight(.semibold))
+            HStack(spacing: 7) {
+                if !lead.isEmpty {
+                    Text(lead)
+                        .monospacedDigit()
+                }
+                ForEach(models) { model in
+                    HStack(spacing: 4) {
+                        ModelSwatch(color: palette.color(model.name))
+                        Text(model.name)
+                        Text(Format.cost(model.cost))
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                    }
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 8)
+        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+        .background(Color.primary.opacity(0.045), in: .rect(cornerRadius: 6))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func accessibilityText(month: Month) -> String {
+        let name = Self.title(month.start)
+        guard let peak = month.days.max(by: { $0.cost < $1.cost }), peak.cost > 0 else { return "No spend in \(name)" }
+        return "Daily spend in \(name), \(Format.cost(month.total)) in total, highest \(Format.cost(peak.cost)) on \(Format.shortDate(peak.date) ?? "")"
+    }
+
+    /// "December 2026"
+    private static func title(_ start: Date) -> String {
+        start.formatted(.dateTime.month(.wide).year())
+    }
+
+    /// "Dec 15"
+    private static func dayLabel(_ start: Date, day: Int) -> String {
+        let date = Calendar.current.date(byAdding: .day, value: day - 1, to: start)
+        return Format.shortDate(date) ?? ""
+    }
+}
+
+/// One color per model across the popover, by all-time spend rank: the top three
+/// get their own, the rest share grey. Orange is left out: it means "approaching
+/// a limit" in the same popover.
+private struct ModelPalette {
+    private static let colors: [Color] = [.accentColor, .accentColor.opacity(0.45), .purple]
+    private let ranks: [String: Int]
+
+    init(_ models: [ModelSpend]) {
+        var ranks: [String: Int] = [:]
+        for (rank, model) in models.prefix(Self.colors.count).enumerated() {
+            ranks[model.name] = rank
+        }
+        self.ranks = ranks
+    }
+
+    func color(_ name: String) -> Color {
+        ranks[name].map { Self.colors[$0] } ?? .gray
+    }
+}
+
+private struct ModelSwatch: View {
+    let color: Color
+    var size: CGFloat = 7
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 2)
+            .fill(color)
+            .frame(width: size, height: size)
+    }
+}
+
+extension ModelTokens {
+    /// At most `limit` entries; when there are more models, the last one sums the
+    /// rest as "Other".
+    static func folded(_ models: [ModelTokens], limit: Int) -> [ModelTokens] {
+        guard models.count > limit else { return models }
+        let rest = models.dropFirst(limit - 1).reduce(0) { $0 + $1.tokens }
+        return models.prefix(limit - 1) + [ModelTokens(name: "Other", tokens: rest)]
+    }
+}
+
+/// Tokens per model under a window's bar, one row each, with a bar against the
+/// top model.
+private struct WindowModelRows: View {
+    let models: [ModelTokens]
+    let palette: ModelPalette
+
+    var body: some View {
+        let largest = Double(models.map(\.tokens).max() ?? 0)
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(models) { model in
+                let tokens = Format.tokens(model.tokens) ?? "0"
+                HStack(spacing: 7) {
+                    ModelSwatch(color: palette.color(model.name))
+                    Text(model.name)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(.quaternary)
+                        Capsule()
+                            .fill(palette.color(model.name))
+                            .frame(width: max(2, 64 * (largest > 0 ? Double(model.tokens) / largest : 0)))
+                    }
+                    .frame(width: 64, height: 3)
+                    Text(tokens)
+                        .fontWeight(.medium)
+                        .monospacedDigit()
+                        .frame(minWidth: 44, alignment: .trailing)
+                }
+                .font(.caption)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(model.name): \(tokens) tokens")
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// Tokens per model on one line, for the 7-day window under the 5-hour one.
+private struct WindowModelLine: View {
+    let models: [ModelTokens]
+    let palette: ModelPalette
+
+    var body: some View {
+        HStack(spacing: 9) {
+            ForEach(models) { model in
+                let tokens = Format.tokens(model.tokens) ?? "0"
+                HStack(spacing: 4) {
+                    ModelSwatch(color: palette.color(model.name))
+                    Text(model.name)
+                    Text(tokens)
+                        .fontWeight(.medium)
+                        .monospacedDigit()
+                }
+                .lineLimit(1)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(model.name): \(tokens) tokens")
+            }
+        }
+        .font(.caption)
+        .accessibilityElement(children: .contain)
     }
 }
 
 /// All-time spend by model: the top three, then everything else.
 private struct ModelList: View {
     let models: [ModelSpend]
-
-    private static let colors: [Color] = [.accentColor, .accentColor.opacity(0.45), .orange, .gray]
+    let palette: ModelPalette
 
     private var rows: [(name: String, cost: Double, share: Double)] {
         let total = models.reduce(0) { $0 + $1.cost }
@@ -648,11 +959,9 @@ private struct ModelList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 HStack(spacing: 8) {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(Self.colors[index])
-                        .frame(width: 8, height: 8)
+                    ModelSwatch(color: palette.color(row.name), size: 8)
                     Text(row.name)
                         .font(.caption)
                     Spacer(minLength: 4)

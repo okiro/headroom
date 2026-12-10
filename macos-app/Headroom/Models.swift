@@ -20,8 +20,30 @@ struct WindowTokens: Codable, Equatable, Sendable {
     var output = 0
     var cacheRead = 0
     var cacheWrite = 0
+    /// Input plus output tokens per model, most first.
+    var models: [ModelTokens] = []
 
     var total: Int { input + output }
+}
+
+extension WindowTokens {
+    /// Tolerates a dashboard cache written before `models` existed.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        input = try container.decode(Int.self, forKey: .input)
+        output = try container.decode(Int.self, forKey: .output)
+        cacheRead = try container.decode(Int.self, forKey: .cacheRead)
+        cacheWrite = try container.decode(Int.self, forKey: .cacheWrite)
+        models = try container.decodeIfPresent([ModelTokens].self, forKey: .models) ?? []
+    }
+}
+
+/// Input plus output tokens of one model, keyed by its display name ("Opus 5.5").
+struct ModelTokens: Codable, Equatable, Identifiable, Sendable {
+    var name: String
+    var tokens: Int
+
+    var id: String { name }
 }
 
 struct TimeWindow: Sendable {
@@ -73,8 +95,24 @@ struct DailySpend: Codable, Equatable, Identifiable, Sendable {
     /// Start of the day in the local time zone.
     var date: Date
     var cost: Double
+    /// Input plus output tokens; nil for a day recorded before per-day detail was
+    /// kept whose transcripts are gone.
+    var tokens: Int?
+    /// Spend per model, highest first; empty when not recorded.
+    var models: [ModelSpend] = []
 
     var id: Date { date }
+}
+
+extension DailySpend {
+    /// Tolerates a dashboard cache written before `tokens` and `models` existed.
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        date = try container.decode(Date.self, forKey: .date)
+        cost = try container.decode(Double.self, forKey: .cost)
+        tokens = try container.decodeIfPresent(Int.self, forKey: .tokens)
+        models = try container.decodeIfPresent([ModelSpend].self, forKey: .models) ?? []
+    }
 }
 
 /// All-time spend on one model, keyed by its display name ("Opus 5.5").
@@ -92,7 +130,8 @@ struct UsageSummary: Codable, Equatable, Sendable {
     var mostTimeProjects: [ProjectSummary] = []
     /// Every project with any spend, of which the two lists show the first few.
     var projectCount = 0
-    /// The last 14 days, oldest first, today last; days without usage are zero.
+    /// Every day from the first of the earliest month with usage through today,
+    /// oldest first, today last; days without usage are zero.
     var dailySpend: [DailySpend] = []
     /// Highest spend first.
     var modelSpend: [ModelSpend] = []
