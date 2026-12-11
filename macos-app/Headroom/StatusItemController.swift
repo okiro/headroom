@@ -47,6 +47,15 @@ final class StatusItemController: NSObject {
         )
 
         observeRateLimits()
+        observeAppearance()
+    }
+
+    private func observeAppearance() {
+        withObservationTracking {
+            popover.appearance = model.appearance.nsAppearance
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeAppearance() }
+        }
     }
 
     private func observeRateLimits() {
@@ -146,6 +155,14 @@ final class StatusItemController: NSObject {
         let openAtLogin = menu.addItem(withTitle: "Open at Login", action: #selector(toggleOpenAtLogin), keyEquivalent: "")
         openAtLogin.target = self
         openAtLogin.state = LoginItem.shared.readNow() ? .on : .off
+        let appearanceMenu = NSMenu()
+        for appearance in Appearance.allCases {
+            let item = appearanceMenu.addItem(withTitle: appearance.title, action: #selector(selectAppearance(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = appearance.rawValue
+            item.state = model.appearance == appearance ? .on : .off
+        }
+        menu.addItem(withTitle: "Appearance", action: nil, keyEquivalent: "").submenu = appearanceMenu
         menu.addItem(.separator())
         menu.addItem(withTitle: "Refresh", action: #selector(refreshFromMenu), keyEquivalent: "r").target = self
         menu.addItem(
@@ -174,6 +191,11 @@ final class StatusItemController: NSObject {
 
     @objc private func toggleOpenAtLogin() {
         LoginItem.shared.setEnabled(!LoginItem.shared.isEnabled)
+    }
+
+    @objc private func selectAppearance(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let appearance = Appearance(rawValue: raw) else { return }
+        model.appearance = appearance
     }
 
     @objc private func toggleConnection() {

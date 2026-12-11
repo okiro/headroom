@@ -23,6 +23,10 @@ final class AppModel {
 
     let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
 
+    var appearance = Appearance(rawValue: UserDefaults.standard.string(forKey: "appearance") ?? "") ?? .system {
+        didSet { UserDefaults.standard.set(appearance.rawValue, forKey: "appearance") }
+    }
+
     @ObservationIgnored private let credentials = CredentialStore()
     @ObservationIgnored private let store = UsageStore()
     @ObservationIgnored private var rateLimitFetch: Task<Void, Never>?

@@ -509,6 +509,13 @@ struct PopoverView: View {
                 get: { LoginItem.shared.isEnabled },
                 set: { LoginItem.shared.setEnabled($0) }
             ))
+            Picker("Appearance", selection: Binding(
+                get: { model.appearance },
+                set: { model.appearance = $0 }
+            )) {
+                ForEach(Appearance.allCases) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
             Divider()
             if model.isConnected {
                 Button("Disconnect from Claude Code") {
