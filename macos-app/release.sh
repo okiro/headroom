@@ -49,12 +49,23 @@ ln -s /Applications "$STAGE/Applications"
 hdiutil create -volname "Headroom $VERSION" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMG" >/dev/null
 codesign --force --timestamp --sign "$IDENTITY" "$DMG"
 
+# notarytool's local file-type check rejects this valid signed UDZO image on the
+# macOS 26.7.3 hosted runner ("must be a ... UDIF disk image"). Check the format
+# here and submit with --force, which skips only that check: Apple's service,
+# stapler and spctl below still validate the image.
+DMG_FORMAT=$(hdiutil imageinfo "$DMG" | awk '/^Format: / { print $2 }')
+if [[ "$DMG_FORMAT" != UDZO ]]; then
+    echo "Expected a UDZO disk image, got '${DMG_FORMAT:-unknown}'" >&2
+    exit 1
+fi
+codesign --verify --strict "$DMG"
+
 if [[ -n "${APPLE_ID:-}" ]]; then
     NOTARY_AUTH=(--apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$TEAM_ID")
 else
     NOTARY_AUTH=(--keychain-profile "$PROFILE")
 fi
-xcrun notarytool submit "$DMG" "${NOTARY_AUTH[@]}" --wait
+xcrun notarytool submit "$DMG" "${NOTARY_AUTH[@]}" --force --wait
 xcrun stapler staple "$DMG"
 spctl --assess --type open --context context:primary-signature -v "$DMG"
 
