@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" width="392" alt="The Headroom dashboard: 64% of the 7-day limit left with a reset countdown, today's, this month's and all-time spend, a 14-day spend chart and spend by model">
+  <img src="docs/screenshot.png" width="392" alt="The Headroom dashboard: 70% of the 7-day limit left with a reset countdown and tokens by model, today's, this month's and all-time spend, a monthly spend chart and spend by model">
 </p>
 
 ---
